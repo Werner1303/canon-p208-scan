@@ -19,6 +19,7 @@ Blatt in den Einzug legen → scannt sofort. Kein Klick, kein Warten.
 - Durchsuchbares PDF (Texterkennung mit tesseract, Deutsch + Englisch).
 - Farbe nur wo nötig (Seiten ohne Farbe werden grau gespeichert, kleinere Dateien).
 - Auflösung 150–600 dpi, Vorgabe 300.
+- Knopf „Mit Überlänge scannen“: für Blätter bis 355 mm (Grenze des Scanners, längere lehnt er ab). Erst drücken, dann einlegen; gilt für einen Einzug.
 - Ein Dokument bis „Fertig“ / neue Datei nach Pause / jedes Blatt eine Datei.
 - Verlauf aller heutigen Dateien: Seiten verschieben (ziehen), löschen und drehen (rechte Maustaste).
 - Große Seitenansicht mit Zoom (Strg + Mausrad zum Mauszeiger, Seitenbreite, ganze Seite).
@@ -72,3 +73,6 @@ Distribution SANE 1.2.1 fails on this scanner (`sane_start: Invalid argument`); 
 Install: `./install.sh` (see above). License: GPL-3.0-or-later.
 Developed by **Claude Code** (Anthropic, Claude Opus 5.5) for and tested by Werner1303.
 The UI and code comments are in German; contributions in English are welcome.
+
+## Anbindung an ein Ablage-Programm (optional)
+In `~/.config/blattscan.json`: `"nachfrage"` = Adresse mit `{name}`; Blattscan fragt sie nach „Fertig“ ab und zeigt, wohin die Datei einsortiert wurde (JSON-Antwort mit `seite`, wahlweise `titel`, `wer`). `"nachfrage_seite"` = Adresse für den Knopf „Ablage zeigen“. Beides leer = aus.

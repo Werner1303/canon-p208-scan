@@ -37,6 +37,7 @@ ZWISCHEN = os.path.expanduser("~/.cache/blattscan")
 SPERRDATEI = os.path.join(ZWISCHEN, "fenster.lock")
 VERLAUF = os.path.join(ZWISCHEN, "verlauf.json")   # heutige Dokumente + was noch ins Archiv muss
 CANON = ("1083", "165f")                         # P-208II im Scanner-Betrieb
+A4_HOEHE = 297.0
 
 VORGABE = {
     "modus": "knopf",          # knopf | pause | blatt
@@ -54,12 +55,14 @@ VORGABE = {
     "auch_eingang": True,      # bei "Fertig" Kopie ins Archiv
     "ablage": "~/Bilder/Scans",
     "archiv": "",              # z. B. ein Ordner, den ein anderes Programm abholt
+    "nachfrage": "",           # Adresse mit {name}: fragt nach "Fertig", wohin die Datei einsortiert wurde
+    "nachfrage_seite": "",     # Adresse, die der Knopf "Ablage zeigen" im Browser öffnet
     "leiste_offen": True,
     "gross": False,            # große Ansicht mit Seitenleiste, sonst nur Bedienung
 }
 
 # ---------------------------------------------------------------- SANE (ctypes)
-GOOD, EOF, NO_DOCS = 0, 5, 7
+GOOD, EOF, JAM, NO_DOCS = 0, 5, 6, 7
 T_BOOL, T_INT, T_FIXED, T_STRING = 0, 1, 2, 3
 CAP_INACTIVE = 32
 STATUS = {1: "nicht unterstützt", 2: "abgebrochen", 3: "Scanner belegt", 4: "ungültig",
@@ -76,6 +79,10 @@ class Option(C.Structure):
     _fields_ = [("name", C.c_char_p), ("title", C.c_char_p), ("desc", C.c_char_p),
                 ("type", C.c_int), ("unit", C.c_int), ("size", C.c_int), ("cap", C.c_int),
                 ("ctype", C.c_int), ("constraint", C.c_void_p)]
+
+
+class Bereich(C.Structure):
+    _fields_ = [("min", C.c_int), ("max", C.c_int), ("quant", C.c_int)]
 
 
 class Param(C.Structure):
@@ -101,6 +108,8 @@ class Scanner:
         L.sane_read.argtypes = [C.c_void_p, C.c_void_p, C.c_int, C.POINTER(C.c_int)]
         L.sane_init(None, None)
         self.h = None
+        self.lang = False
+        self.hoehe = A4_HOEHE
 
     def oeffnen(self):
         liste = C.POINTER(C.POINTER(Geraet))()
@@ -155,19 +164,37 @@ class Scanner:
             return None
         return buf.value
 
-    def einstellen(self, e):
+    def groesste_hoehe(self):
+        """Längstes Blatt in mm, das der Treiber zulässt."""
+        _, o = self._opt("page-height")
+        return C.cast(o.constraint, C.POINTER(Bereich)).contents.max / 65536
+
+    def einstellen(self, e, lang=False):
         self.setzen("source", "ADF Duplex" if e["beidseitig"] else "ADF Front")
         self.setzen("mode", "Color" if e["farbe"] else "Gray")
         self.setzen("resolution", e["dpi"])
         # feste A4-Größe: der Zuschnitt im Treiber schnitt am 30.10. Kopf und Fuß ab
         self.setzen("page-width", 216.0)    # volle Breite: seitlich verrutschte Blätter nicht anschneiden
-        self.setzen("page-height", 297.0)
+        self.lang = lang
+        self.dpi = e["dpi"]
+        # Überlänge: der Scanner meldet 14 Zoll = 355,5 mm; 400-3000 mm lehnte er am 03.11. beim Start ab
+        self.hoehe = self.groesste_hoehe() if lang else A4_HOEHE
+        self.setzen("page-height", self.hoehe)
         self.setzen("swcrop", False)
-        self.setzen("swdeskew", e["gerade"])
+        # Überlänge: nicht gerade rücken, sonst wäre das leere Ende nicht mehr sauber erkennbar
+        self.setzen("swdeskew", e["gerade"] and not lang)
         self.setzen("swskip", 0.0)    # Leerseiten prüft leer() selbst, Treiber hielt sie für voll
 
-    def papier_da(self):
-        return bool(self.lesen("adf-loaded"))
+    def einzug(self):
+        """"blatt", "leer" oder "stau" (Blatt steckt fest)."""
+        i, o = self._opt("adf-loaded")
+        if o is None or o.cap & CAP_INACTIVE:
+            return "leer"
+        buf = C.c_int()
+        st = self.lib.sane_control_option(self.h, i, 0, C.byref(buf), None)
+        if st == JAM:
+            return "stau"
+        return "blatt" if st == GOOD and buf.value else "leer"
 
     def seite(self):
         """Eine Seite holen. None = kein Papier mehr."""
@@ -192,10 +219,23 @@ class Scanner:
                 raise ScanFehler(STATUS.get(st, "Lesefehler %d" % st))
             daten += buf.raw[:n.value]
         zeilen = len(daten) // p.bpl
+        if self.lang and zeilen:
+            zeilen = self.ohne_leeres_ende(daten, p.bpl, zeilen)
         art = "RGB" if p.format == 1 else "L"
         bild = Image.frombytes(art, (p.ppl, zeilen), bytes(daten[:zeilen * p.bpl]), "raw",
                                art, p.bpl)
         return bild, seite_hinten
+
+    def ohne_leeres_ende(self, daten, bpl, zeilen):
+        """Der Treiber füllt nach dem Blattende bis zur eingestellten Höhe mit einem festen Wert auf.
+        Echte Scanzeilen sind nie ganz gleichförmig: von unten alle gleichförmigen Zeilen weg."""
+        fuell = daten[zeilen * bpl - 1]
+        ende = zeilen
+        while ende > 100 and daten[(ende - 1) * bpl:ende * bpl].count(fuell) == bpl:
+            ende -= 1
+        log("Überlänge: %d Zeilen gelesen, Blatt %d Zeilen = %.0f mm, Füllwert %d" %
+            (zeilen, ende, ende / self.dpi * 25.4, fuell))
+        return ende
 
     def ende(self):
         self.lib.sane_cancel(self.h)
@@ -286,6 +326,26 @@ def pdf_bauen(seiten, ziel, e):
         bilder[0].save(tmp, "PDF", save_all=True, append_images=bilder[1:],
                        resolution=e["dpi"])
         os.replace(tmp, ziel)
+
+
+def nachfragen(adresse, name, melden, dauer=480):
+    """Nach der Übergabe ans Archiv: abholendes Programm fragen, wo die Datei gelandet ist.
+    Erwartet JSON mit "seite" (leer = noch in Arbeit, "-" = nichts Passendes) und wahlweise "titel"."""
+    import urllib.request, urllib.parse
+    ende = time.time() + dauer
+    while time.time() < ende:
+        time.sleep(10)
+        try:
+            a = json.load(urllib.request.urlopen(adresse.replace("{name}", urllib.parse.quote(name)), timeout=5))
+        except Exception:
+            continue
+        seite = a.get("seite", "")
+        if seite == "-":
+            melden("%s: keine passende Seite gefunden – bitte zuordnen" % name)
+            return
+        if seite:
+            melden("%s → %s (einsortiert: %s)" % (name, a.get("titel") or seite, a.get("wer", "?")))
+            return
 
 
 def ins_archiv(ziel):
@@ -437,6 +497,7 @@ class Fenster(Gtk.Window):
         self.archiv_offen = {}       # PDF -> Zeit, gespeichert, aber noch nicht im Archiv
         self.verlauf_laden()
         self.anhaengen = False
+        self.lang = False            # Knopf Überlänge: gilt für den nächsten Einzug
         self.letzte_seite_zeit = 0
         self.scannt = False          # solange der Einzug läuft, nicht speichern
         self.scan_zeit = 0           # letzte Antwort vom Scanner während des Einzugs
@@ -533,6 +594,16 @@ class Fenster(Gtk.Window):
         knoepfe.pack_start(self.k_fertig, True, True, 0)
         knoepfe.pack_start(self.k_mehr, True, True, 0)
         box.pack_start(knoepfe, False, False, 0)
+        if self.e.get("nachfrage_seite"):
+            k_ablage = Gtk.Button(label="Ablage zeigen")
+            k_ablage.set_tooltip_text("Zeigt im Browser, wohin die Scans einsortiert wurden")
+            k_ablage.connect("clicked", lambda *_: subprocess.Popen(["xdg-open", self.e["nachfrage_seite"]]))
+            box.pack_start(k_ablage, False, False, 0)
+        self.k_lang = Gtk.ToggleButton(label="Mit Überlänge scannen")
+        self.k_lang.set_tooltip_text("Erst drücken, dann das lange Blatt einlegen. "
+                                     "Gilt für diesen Einzug, danach wieder A4.")
+        self.k_lang.connect("toggled", self.lang_umschalten)
+        box.pack_start(self.k_lang, False, False, 0)
         self.k_anh = Gtk.ToggleButton(label="Nächste Blätter an letzte Datei anhängen")
         self.k_anh.connect("toggled", self.anhaengen_umschalten)
         box.pack_start(self.k_anh, False, False, 0)
@@ -628,6 +699,13 @@ class Fenster(Gtk.Window):
             self.zeige("Noch keine Datei zum Anhängen")
         self.zaehlen()
 
+    def lang_umschalten(self, w):
+        self.lang = w.get_active()
+        self.neu_einstellen = True
+        log("Knopf Überlänge: %s" % ("an" if self.lang else "aus"))
+        if not self.scannt:
+            self.zeige("Überlänge an – langes Blatt einlegen" if self.lang else "Bereit – Blatt einlegen")
+
     def uhr(self):
         # 30.10. 15:02: Treiber blieb nach dem letzten Blatt hängen (Einzug leer), auch Abstecken
         # half nicht. Der Faden steckt dann im Treiber fest -> Programm neu starten.
@@ -683,6 +761,8 @@ class Fenster(Gtk.Window):
     def scan_schleife(self):
         sc = None
         self.neu_einstellen = True
+        stau = False
+        warten = False               # nach einem Fehler: Blatt nicht immer wieder neu versuchen
         while self.lauf:
             try:
                 if sc is None:
@@ -690,11 +770,32 @@ class Fenster(Gtk.Window):
                 if sc.h is None:
                     sc.oeffnen()
                     self.neu_einstellen = True
-                    self.zeige("Bereit – Blatt einlegen")
+                    if not warten:
+                        self.zeige("Bereit – Blatt einlegen")
                 if self.neu_einstellen:
-                    sc.einstellen(self.e)
                     self.neu_einstellen = False
-                if not (sc.papier_da() or self.manuell.is_set()):
+                    sc.einstellen(self.e, self.lang)
+                    if sc.lang:
+                        log("Überlänge an: Höhe %.0f mm" % sc.hoehe)
+                zustand = sc.einzug()
+                if zustand == "stau":
+                    if not stau:
+                        log("Papierstau")
+                        self.zeige("Papierstau – Blatt herausziehen")
+                    stau = True
+                    self.manuell.clear()
+                    time.sleep(0.5)
+                    continue
+                if stau:
+                    stau = False
+                    log("Papierstau behoben")
+                    self.zeige("Überlänge an – langes Blatt einlegen" if self.lang else "Bereit – Blatt einlegen")
+                if zustand != "blatt":
+                    warten = False
+                elif warten and not self.manuell.is_set():
+                    time.sleep(0.25)
+                    continue
+                if not (zustand == "blatt" or self.manuell.is_set()):
                     time.sleep(0.25)
                     continue
                 self.manuell.clear()
@@ -713,9 +814,13 @@ class Fenster(Gtk.Window):
                 self.scannt = False
                 self.letzte_seite_zeit = time.time()
                 self.zeige("Bereit – Blatt einlegen" if n else "Kein Blatt im Einzug")
+                if n and sc.lang:       # Überlänge gilt nur für diesen Einzug
+                    GLib.idle_add(self.k_lang.set_active, False)
             except ScanFehler as f:
                 self.scannt = False
-                self.zeige(str(f))
+                warten = True
+                log("Scanfehler: %s" % f)
+                self.zeige("%s – Blatt herausnehmen" % f)
                 if sc:
                     sc.schliessen()
                 time.sleep(2)
@@ -757,6 +862,9 @@ class Fenster(Gtk.Window):
                     for z in dateien:
                         ins_archiv(z)
                         log("ins Archiv: %s" % os.path.basename(z))
+                        if ARCHIV and self.e.get("nachfrage"):
+                            threading.Thread(target=nachfragen, daemon=True, args=(
+                                self.e["nachfrage"], os.path.basename(z), lambda t: (log(t), self.zeige(t)))).start()
                     self.zeige("Fertig – %d Datei(en) im Archiv" % len(dateien) if dateien else "Fertig")
                     GLib.idle_add(self.zaehlen)
             except Exception as f:
